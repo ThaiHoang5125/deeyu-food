@@ -213,7 +213,7 @@ async function changePassword(required = false) {
   }
   return false;
 }
-const credentials = r => dialog("Thông tin đăng nhập — Chỉ hiện một lần", `<div class="fgrid"><label>Tên</label><b>${esc(r.name)}</b><label>Mật khẩu tạm</label><code style="user-select:all">${esc(r.password)}</code><label>Khóa 2FA</label><code style="user-select:all">${esc(String(r.secret).replace(/(.{4})(?=.)/g, "$1 "))}</code></div><p><a href="${esc(String(r.uri).startsWith("otpauth://") ? r.uri : "")}">Mở trong app xác thực</a></p><p>Người dùng phải nhập khóa này vào Google Authenticator / Authy (Thêm tài khoản → Nhập khóa thiết lập), rồi đăng nhập và đổi mật khẩu.</p>`, `<button class="btn primary" data-v="1">Đã lưu lại</button>`);
+const credentials = r => dialog("Thông tin đăng nhập — Chỉ hiện một lần", `<div class="fgrid"><label>Tên</label><b>${esc(r.name)}</b><label>Mật khẩu tạm</label><code style="user-select:all">${esc(r.password)}</code></div><p>Người dùng đăng nhập bằng mật khẩu tạm này rồi đổi mật khẩu.</p>`, `<button class="btn primary" data-v="1">Đã lưu lại</button>`);
 const admBtn = (op, r, label) => `<button class="btn mini" data-adm="${op}" data-id="${esc(r.id)}">${label}</button>`;
 
 document.addEventListener("click", async e => {
@@ -232,7 +232,7 @@ document.addEventListener("click", async e => {
       const payload = { action: "adminUpdate", id: r.id, op };
       if (op === "role") { payload.role = await choose("Đổi vai trò của " + r.name, Object.entries(ROLES).map(([v, l]) => [l, v])); if (!payload.role) return; }
       if (op === "active") payload.active = !r.active;
-      const label = { role: "Đổi vai trò", active: r.active ? "Vô hiệu" : "Kích hoạt", reset: "Cấp lại mật khẩu + 2FA", kick: "Đăng xuất mọi phiên", delete: "Xóa" }[op];
+      const label = { role: "Đổi vai trò", active: r.active ? "Vô hiệu" : "Kích hoạt", reset: "Cấp lại mật khẩu", kick: "Đăng xuất mọi phiên", delete: "Xóa" }[op];
       if (!confirm(`${label} cho ${r.name}?`) || !S.token) return;
       result = await call(payload);
     }
@@ -400,7 +400,7 @@ function view(by) {
     { h: "Vai trò", f: r => `<span class="tag brand">${esc(ROLES[r.role] || r.role)}</span>` },
     { h: "Trạng thái", f: r => `<span class="tag ${r.active ? "ok" : "bad"}">${r.active ? "Hoạt động" : "Đã vô hiệu"}</span>${r.must_change ? ` <span class="tag warn">Chờ đổi mật khẩu</span>` : ""}` },
     { h: "Đăng nhập gần nhất", f: r => when(r.last_login) }, { h: "Số phiên", num: true, f: r => esc(r.sessions) },
-    { h: "", f: r => admBtn("role", r, "Đổi vai trò") + admBtn("active", r, r.active ? "Vô hiệu" : "Kích hoạt") + admBtn("reset", r, "Cấp lại mật khẩu + 2FA") + admBtn("kick", r, "Đăng xuất mọi phiên") + admBtn("delete", r, "Xóa") }], S.admins.filter(r => match(r, q)));
+    { h: "", f: r => admBtn("role", r, "Đổi vai trò") + admBtn("active", r, r.active ? "Vô hiệu" : "Kích hoạt") + admBtn("reset", r, "Cấp lại mật khẩu") + admBtn("kick", r, "Đăng xuất mọi phiên") + admBtn("delete", r, "Xóa") }], S.admins.filter(r => match(r, q)));
   if (S.tab === "log") return table([{ h: "Thời gian", f: r => when(r.time) }, { h: "Thao tác", f: r => `<span class="tag ${r.op === "delete" ? "bad" : r.op === "insert" ? "ok" : "info"}">${esc({ insert: "Thêm", update: "Sửa", delete: "Xóa", admin: "Quản trị" }[r.op] || r.op)}</span> ${esc(r.tbl)}` },
     { h: "Nội dung", wide: true, f: r => esc(logText(r)) }, { h: "Ai", f: r => `${esc(r.admin || r.ip)}<div class="mute small">${esc(r.ip)}</div>` },
     { h: "", f: r => !["insert", "update", "delete"].includes(r.op) ? "" : r.undone ? `<span class="tag">Đã hoàn tác</span>` : `<button class="btn mini" data-stop data-act="undo" data-id="${esc(r.id)}">Hoàn tác</button>` }], d.log.filter(r => match(r, q)), "Chưa có thao tác nào");
@@ -444,16 +444,16 @@ function draw() {
   if (!S.data || S.me?.role === "viewer") S.edit = false;
   document.body.classList.toggle("edit", S.edit);
   if (!S.data) {
-    root.innerHTML = `<div class="login"><img src="img/logo-256.png" alt=""><h2>Quản trị dữ liệu</h2><p>Đăng nhập bằng tài khoản và mã xác thực từ ứng dụng 2FA</p>
-      <input id="loginName" type="text" placeholder="Tên" aria-label="Tên" autocomplete="username" autofocus><input id="loginPassword" type="password" placeholder="Mật khẩu" aria-label="Mật khẩu" autocomplete="current-password"><input id="loginCode" type="text" placeholder="Mã xác thực" aria-label="Mã xác thực" inputmode="numeric" maxlength="6" autocomplete="one-time-code"><button class="btn primary" id="go" ${S.busy ? "disabled" : ""}>${S.busy ? "Đang tải…" : "Vào"}</button><div class="err" id="err">${esc(S.err)}</div></div>`;
+    root.innerHTML = `<div class="login"><img src="img/logo-256.png" alt=""><h2>Quản trị dữ liệu</h2><p>Đăng nhập bằng tên và mật khẩu</p>
+      <input id="loginName" type="text" placeholder="Tên" aria-label="Tên" autocomplete="username" autofocus><input id="loginPassword" type="password" placeholder="Mật khẩu" aria-label="Mật khẩu" autocomplete="current-password"><button class="btn primary" id="go" ${S.busy ? "disabled" : ""}>${S.busy ? "Đang tải…" : "Vào"}</button><div class="err" id="err">${esc(S.err)}</div></div>`;
     const go = async () => {
       if (S.busy) return;
-      const name = $("#loginName").value.trim(), password = $("#loginPassword").value, code = $("#loginCode").value.trim();
-      if (!name || !password || !/^\d{6}$/.test(code)) { S.err = "Nhập tên, mật khẩu và mã xác thực gồm 6 chữ số"; $("#err").textContent = S.err; return; }
+      const name = $("#loginName").value.trim(), password = $("#loginPassword").value;
+      if (!name || !password) { S.err = "Nhập tên và mật khẩu"; $("#err").textContent = S.err; return; }
       S.busy = true; S.err = ""; $("#err").textContent = "";
       $("#go").disabled = true; $("#go").textContent = "Đang tải…";
       try {
-        const r = await call({ action: "adminLogin", name, password, code });
+        const r = await call({ action: "adminLogin", name, password });
         S.token = r.token; S.me = { name: r.name, role: r.role };
         if (r.mustChange && !await changePassword(true)) { if (S.token) { try { await call({ action: "adminLogout" }); } catch {} clearAuth(); } }
         else { sessionStorage.setItem("deeyu_admin_t", S.token); await load(); }
