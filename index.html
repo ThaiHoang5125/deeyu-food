@@ -712,7 +712,7 @@ async function viewStats() {
   const day = iso => new Date(iso).toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" });
   const row = (l, v, cls = "") => `<div class="statrow ${cls}"><span>${l}</span><b ${cls === "ok" ? 'style="color:var(--ok)"' : cls === "bad" ? 'style="color:var(--bad)"' : ""}>${money(v)}</b></div>`;
   const ico = k => I(k === "nuoc" ? "cup" : "rice", "sm");
-  const itemRow = it => `<div class="statrow mute"><span>${day(it.date)} ${ico(it.kind)} ${esc(it.shop || "(chưa đặt tên quán)")}</span><span>${money(it.due)} ${it.paid ? `<span class="tag ok">Đã trả</span>` : it.claimed ? `<span class="tag info">Báo đã chuyển</span>` : `<span class="tag locked">Chưa trả</span>`}</span></div>`;
+  const itemRow = it => `<div class="statrow mute"><span>${day(it.date)} ${ico(it.kind)} ${esc(it.shop || "(chưa đặt tên quán)")}</span><span>${money(it.due)} ${it.paid ? `<span class="tag ok">Đã trả</span>` : it.left > 0 && it.left < it.due ? `<span class="tag locked">Còn thiếu ${money(it.left)}</span>` : it.claimed ? `<span class="tag info">Báo đã chuyển</span>` : `<span class="tag locked">Chưa trả</span>`}</span></div>`;
   const drawThu = () => {
     const c = r.collect, owing = c.people.filter(p => p.unpaid > 0), done = c.people.filter(p => p.unpaid <= 0);
     return `<div class="card"><h2>Tôi thu hộ</h2><div class="mute">Các phiên do bạn tạo</div>
@@ -1177,14 +1177,18 @@ async function viewCreate() {
 }
 
 /* ===== PHIÊN ===== */
+// Chữ ký đơn của mình trên server (giống orderSig ở worker): gửi kèm khi đặt, đơn đã bị sửa ở nơi khác thì server từ chối ghi đè
+const orderSig = rows => rows.map(r => [r.item, r.size || "", r.toppings || "", r.qty].join("~")).sort().join("\n");
+function syncCart(orders) {
+  const mine = orders.filter(o => o.phone === state.user.phone);
+  state.cart = mine.map(o => ({ name: o.item, size: o.size || "", toppings: o.toppings ? o.toppings.split("|") : [], qty: o.qty, note: o.note }));
+  state.cartBase = orderSig(mine);
+}
 async function viewSession(keepCart = false) {
   $("#app").innerHTML = state.data ? $("#app").innerHTML : `<div class="card skel" style="background:none;box-shadow:none;padding:4px 2px"><i style="height:24px"></i><i></i><i></i></div>${skel(3)}`;
   try {
     const d = await api("getSession", { id: state.sid });
-    if (!keepCart) {
-      state.cart = d.orders.filter(o => o.phone === state.user.phone)
-        .map(o => ({ name: o.item, size: o.size || "", toppings: o.toppings ? o.toppings.split("|") : [], qty: o.qty, note: o.note }));
-    }
+    if (!keepCart) syncCart(d.orders);
     state.data = d;
     drawSession();
     clearInterval(state.timer);
@@ -1199,7 +1203,7 @@ async function refreshSession() {
     const d = await api("getSession", { id: state.sid, v: state.data?.v });
     if (d.same) return;
     const known = new Set((state.data?.notices || []).map(n => n.id));
-    state.data = d; drawSession();
+    state.data = d; if (!state.cartDirty) syncCart(d.orders); drawSession();
     if ((d.notices || []).some(n => !known.has(n.id))) toast("Chủ phiên đã sửa đơn của bạn – xem thông báo ở đầu trang");
   } catch {}
 }
@@ -1291,6 +1295,12 @@ const recvWord = s => s.kind === "nuoc" ? "nước" : s.kind === "com" ? "cơm" 
 // Phiên cũ (kind trống) có cả cơm và nước; phiên mới chỉ một loại
 const kindTypes = s => s.kind ? [s.kind] : ["com", "nuoc"];
 const subsidyOf = (s, amount, portions) => Math.min(amount, (s.subsidy || 0) * portions);
+const dueOfRows = (s, rows) => { const a = rows.reduce((t, o) => t + o.price * o.qty, 0); return a - subsidyOf(s, a, rows.reduce((n, o) => n + (isPortion(s, o.type, o.item) ? o.qty : 0), 0)); };
+// Tiền còn thiếu của một người (p có paid, paid_amt = tiền chủ phiên đã nhận): đã trả đủ = 0; đặt thêm sau khi trả = phần chênh
+const leftOf = (p, due) => p.paid ? 0 : Math.max(0, due - (p.paid_amt || 0));
+// Nhãn "đã trả một phần, còn thiếu" / "trả dư" (rỗng nếu không có)
+const payNote = (p, due) => !p.paid && p.paid_amt > 0 && due > p.paid_amt ? `<span class="tag locked">Đã trả ${money(p.paid_amt)} · còn thiếu ${money(due - p.paid_amt)}</span>`
+  : p.paid && p.paid_amt > due ? `<span class="tag info">Trả dư ${money(p.paid_amt - due)}</span>` : "";
 const cartSubsidy = () => subsidyOf(state.data.session, cartTotal(),
   state.cart.reduce((n, l) => n + (isPortion(state.data.session, findVariant(l.name, l.size)?.type, l.name) ? l.qty : 0), 0));
 // Ghi chú theo loại { com: [...], nuoc: [...] } lưu dạng JSON trong session.note
@@ -1500,7 +1510,7 @@ function paintPeople() {
   const box = $("#peopleCard"); if (!box) return;
   const s = state.data.session, me = state.user.phone, view = state.peopleView ||= "person", by = new Map();
   state.data.orders.forEach(o => {
-    if (!by.has(o.phone)) by.set(o.phone, { phone: o.phone, name: o.name, paid: o.paid, claimed: o.claimed, rows: [] });
+    if (!by.has(o.phone)) by.set(o.phone, { phone: o.phone, name: o.name, paid: o.paid, claimed: o.claimed, paid_amt: o.paid_amt, rows: [] });
     by.get(o.phone).rows.push({ label: orderLabel(o), qty: o.qty, note: o.note });
   });
   if (state.cartDirty) {   // đơn đang sửa của tôi thay cho đơn đã lưu
@@ -1509,7 +1519,7 @@ function paintPeople() {
   }
   const people = [...by.values()].sort((a, b) => (b.phone === me) - (a.phone === me) || a.name.localeCompare(b.name, "vi"));
   const nameOf = p => p.phone === me ? "Bạn" : p.name, portions = people.reduce((n, p) => n + p.rows.reduce((q, r) => q + r.qty, 0), 0);
-  const tag = p => p.pending ? `<span class="tag">Chưa bấm đặt</span>` : p.paid ? `<span class="tag ok">Đã trả</span>` : p.claimed ? `<span class="tag info">Báo đã chuyển</span>` : s.prepay ? `<span class="tag locked">Chờ chuyển khoản</span>` : "";
+  const tag = p => p.pending ? `<span class="tag">Chưa bấm đặt</span>` : payNote(p, dueOfRows(s, state.data.orders.filter(o => o.phone === p.phone))) || (p.paid ? `<span class="tag ok">Đã trả</span>` : p.claimed ? `<span class="tag info">Báo đã chuyển</span>` : s.prepay ? `<span class="tag locked">Chờ chuyển khoản</span>` : "");
   let body;
   if (!people.length) body = `<div class="empty">${I("users")}Chưa có ai đặt – bạn là người đầu tiên!</div>`;
   else if (view === "person") body = people.map(p => `<div class="item person">${avatar(p.name, p.phone)}<div class="grow"><div class="row"><b class="grow">${esc(nameOf(p))}</b>${tag(p)}</div>
@@ -1530,10 +1540,11 @@ function paintBar() {
   const s = state.data.session, sub = cartSubsidy(), total = cartTotal() - sub, count = state.cart.reduce((t, l) => t + l.qty, 0);
   const mine = state.data.orders.filter(o => o.phone === state.user.phone);
   const paid = mine.length > 0 && mine.every(o => o.paid), claimed = mine.length > 0 && mine.every(o => o.claimed);
+  const got = mine.length && !paid ? mine[0].paid_amt || 0 : 0;   // đặt thêm sau khi đã trả: chỉ thiếu phần chênh
   const canPay = total > 0 && s.bank && s.account, open = isOpen();
   const word = s.kind === "nuoc" ? "Đặt nước" : s.kind === "com" ? "Đặt cơm" : "Đặt món";
   const dirty = state.cartDirty && (count || mine.length);
-  const hint = saver.msg || (dirty ? "Chưa lưu đơn" : !count ? (open ? "Bấm + để chọn món" : "") : paid ? "✓ Người đặt đã xác nhận chuyển khoản" : claimed ? "Đã báo chuyển – chờ người đặt xác nhận"
+  const hint = saver.msg || (dirty ? "Chưa lưu đơn" : !count ? (open ? "Bấm + để chọn món" : "") : paid ? "✓ Người đặt đã xác nhận chuyển khoản" : got ? `Đã trả ${money(got)} – còn thiếu ${money(Math.max(0, total - got))}` : claimed ? "Đã báo chuyển – chờ người đặt xác nhận"
     : s.prepay ? "Cần chuyển khoản trước – đơn chỉ được tính sau khi người đặt xác nhận" : mine.length ? "✓ Đã đặt" : "");
   const hintCls = /^⚠/.test(saver.msg) ? "bad" : !dirty && (paid || /^✓/.test(hint)) ? "ok" : "";
   // Một hàng: giỏ (số món + tổng tiền) · nút chuyển khoản · nút Đặt. Có cả hai nút thì nút chuyển khoản thu gọn thành icon
@@ -1559,12 +1570,12 @@ function paintBar() {
 function ordersByPerson(orders, manage) {
   if (!orders.length) return `<span class="mute">Chưa có ai đặt.</span>`;
   const by = {}, s = state.data.session, tot = { amount: 0, sub: 0 };
-  orders.forEach(o => (by[o.phone] ||= { name: o.name, paid: o.paid, claimed: o.claimed, rows: [] }).rows.push(o));
+  orders.forEach(o => (by[o.phone] ||= { name: o.name, paid: o.paid, claimed: o.claimed, paid_amt: o.paid_amt, rows: [] }).rows.push(o));
   const list = Object.entries(by).map(([ph, p]) => {
     const amount = p.rows.reduce((t, o) => t + o.price * o.qty, 0);
     const sub = subsidyOf(s, amount, p.rows.reduce((n, o) => n + (isPortion(s, o.type, o.item) ? o.qty : 0), 0));
     tot.amount += amount; tot.sub += sub;
-    const claim = p.claimed && !p.paid ? `<span class="tag info">Báo đã chuyển</span>` : "";
+    const claim = payNote(p, amount - sub) + (p.claimed && !p.paid ? `<span class="tag info">Báo đã chuyển</span>` : "");
     return `<div class="item person">${avatar(p.name, ph)}<div class="grow">
       <div class="row"><div class="grow"><b>${esc(p.name)}</b> <span class="mute">${esc(ph)}</span></div>
         <b class="num" title="${sub ? `Tiền món ${money(amount)} − hỗ trợ ${money(sub)}` : ""}">${money(amount - sub)}</b></div>
@@ -1601,10 +1612,12 @@ async function placeNow() {
     state.cartDirty = false; saver.msg = "✓ Đã đặt"; saver.running = false;
     if ($("#peopleCard")) paintPeople(); paintBar();
     saver.running = true;
-    const d = await api("placeOrder", { id: sid, items });
+    const d = await api("placeOrder", { id: sid, items, base: state.cartBase });
+    if (d.orders) state.cartBase = orderSig(d.orders.filter(o => o.phone === me));
     if (state.view === "session" && state.sid === sid) { const nt = state.data.notices; state.data = d.session ? d : state.data; if (!d.notices) state.data.notices = nt; }
   } catch (e) {
-    if (state.view === "session" && state.sid === sid) { state.data.orders = before; state.cartDirty = true; }
+    const stale = e.message.startsWith("Đơn của bạn vừa được sửa");
+    if (state.view === "session" && state.sid === sid) { state.data.orders = before; state.cartDirty = !stale; if (stale) viewSession(); }
     saver.msg = "⚠ Chưa đặt được: " + e.message;
   }
   saver.running = false;
@@ -1640,10 +1653,12 @@ function showPay() {
   $("#payCard")?.remove();
   const mine = state.data.orders.filter(o => o.phone === state.user.phone);
   const done = !mine.length ? "" : mine.every(o => o.paid) ? "✓ Người đặt đã xác nhận" : mine.every(o => o.claimed) ? "Đã báo chuyển – chờ người đặt xác nhận" : "";
+  const got = mine.length && !mine[0].paid ? mine[0].paid_amt || 0 : 0;
   const box = document.createElement("div");
   box.className = "card"; box.id = "payCard";
-  box.innerHTML = payBoxHtml(s, total)
+  box.innerHTML = payBoxHtml(s, Math.max(0, total - got))
     + (sub ? `<div class="mute center mt2">Tiền món ${money(total + sub)} − Deeyu hỗ trợ ${money(sub)}</div>` : "")
+    + (got ? `<div class="mute center mt2">Tổng ${money(total)} − đã trả trước ${money(got)}: chỉ chuyển phần còn thiếu</div>` : "")
     + (done ? `<div class="tag ${/^✓/.test(done) ? "ok" : "info"} mt3" style="display:flex;justify-content:center;padding:8px">${done}</div>` : `<button class="primary" id="claimBtn">${I("check", "sm")} Tôi đã chuyển khoản</button>`);
   $("#panel").prepend(box);
   paintQrs();
@@ -2151,13 +2166,13 @@ function wireImport(type) {
 // Ô số liệu đầu tab Chốt & thu: số người, số phần, đã thu / cần thu (đã trừ hỗ trợ)
 function closeKpis() {
   const s = state.data.session, by = {};
-  state.data.orders.forEach(o => (by[o.phone] ||= { paid: o.paid, claimed: o.claimed, rows: [] }).rows.push(o));
+  state.data.orders.forEach(o => (by[o.phone] ||= { paid: o.paid, claimed: o.claimed, paid_amt: o.paid_amt, rows: [] }).rows.push(o));
   let need = 0, got = 0, qty = 0, sub = 0, claimed = 0;
   const ps = Object.values(by);
   ps.forEach(p => {
     const a = p.rows.reduce((t, o) => t + o.price * o.qty, 0), sb = subsidyOf(s, a, p.rows.reduce((n, o) => n + (isPortion(s, o.type, o.item) ? o.qty : 0), 0));
     need += a - sb; sub += sb; qty += p.rows.reduce((n, o) => n + o.qty, 0);
-    if (p.paid) got += a - sb; else if (p.claimed) claimed++;
+    got += a - sb - leftOf(p, a - sb); if (!p.paid && p.claimed) claimed++;
   });
   const unpaid = ps.filter(p => !p.paid).length;
   return `<div class="kpis"><div class="kpi"><span>Người đặt</span><b>${ps.length}</b></div><div class="kpi"><span>Số phần</span><b>${qty}</b></div>
@@ -2333,7 +2348,7 @@ function drawManage() {
     $("#lock").onclick = async () => {
       // Phiên chuyển khoản trước: đơn chưa "Đã trả" không vào tin nhắn gửi quán – liệt kê để chủ phiên biết
       const todo = state.data.session.prepay ? peopleStatus().filter(p => !p.paid) : [];
-      const list = todo.map(p => `• ${p.name}: ${p.rows.map(o => orderLabel(o) + (o.qty > 1 ? ` ×${o.qty}` : "")).join(", ")} – ${money(p.due)}`).join("\n");
+      const list = todo.map(p => `• ${p.name}: ${p.rows.map(o => orderLabel(o) + (o.qty > 1 ? ` ×${o.qty}` : "")).join(", ")} – ${money(p.left)}`).join("\n");
       if (isOpen() && !await ask(`Chốt đơn?\nMọi người sẽ không đặt thêm hay sửa đơn được. Bạn có thể mở lại sau.${todo.length ? `\n\n⚠ ${todo.length} người chưa thanh toán nên đơn của họ chưa hiện trong tin nhắn gửi quán:\n${list}` : ""}`, "Chốt đơn")) return;
       try { await api("setStatus", { id: state.sid, status: isOpen() ? "locked" : "open" }); await refreshSession(); } catch (e) { toast(e.message); }
     };
@@ -2352,10 +2367,10 @@ function paintManageOrders() {
 }
 // Đánh dấu một người đã / chưa trả (tab Chốt & thu và tab Chưa chuyển dùng chung)
 async function togglePaid(ph, v) {
-  const rows = state.data.orders.filter(o => o.phone === ph), old = rows.map(o => o.paid);
-  rows.forEach(o => o.paid = v); paintManageOrders();
+  const rows = state.data.orders.filter(o => o.phone === ph), old = rows.map(o => [o.paid, o.paid_amt]);
+  rows.forEach(o => { o.paid = v; o.paid_amt = v ? null : 0; }); paintManageOrders();   // như server: xác nhận = nhận đủ, bỏ xác nhận = chưa nhận đồng nào
   try { await api("setPaid", { id: state.sid, orderPhone: ph, paid: v }); }
-  catch (e) { rows.forEach((o, i) => o.paid = old[i]); paintManageOrders(); toast(e.message); }
+  catch (e) { rows.forEach((o, i) => [o.paid, o.paid_amt] = old[i]); paintManageOrders(); toast(e.message); }
 }
 function wirePaid() {
   document.querySelectorAll("[data-paid]").forEach(b => b.onclick = () => togglePaid(b.dataset.paid, b.dataset.v === "1"));
@@ -2412,10 +2427,11 @@ async function ownerEdit(action, [ph, item, size, toppings]) {
 // Tab "Chưa chuyển": những người đã đặt mà chủ phiên chưa đánh dấu "Đã trả". Tick = đã nhận tiền (giống nút Đã trả ở Chốt & thu)
 function peopleStatus() {
   const s = state.data.session, by = {};
-  state.data.orders.forEach(o => (by[o.phone] ||= { phone: o.phone, name: o.name, paid: o.paid, claimed: o.claimed, rows: [] }).rows.push(o));
+  state.data.orders.forEach(o => (by[o.phone] ||= { phone: o.phone, name: o.name, paid: o.paid, claimed: o.claimed, paid_amt: o.paid_amt, rows: [] }).rows.push(o));
   return Object.values(by).map(p => {
     const amount = p.rows.reduce((t, o) => t + o.price * o.qty, 0);
     p.due = amount - subsidyOf(s, amount, p.rows.reduce((n, o) => n + (isPortion(s, o.type, o.item) ? o.qty : 0), 0));
+    p.left = leftOf(p, p.due);
     return p;
   }).sort((a, b) => a.name.localeCompare(b.name, "vi"));
 }
@@ -2423,7 +2439,7 @@ const unpaidCount = () => peopleStatus().filter(p => !p.paid).length;
 function unpaidHtml() {
   const ps = peopleStatus(), todo = ps.filter(p => !p.paid), done = ps.filter(p => p.paid);
   const row = p => `<label class="chk item person">${avatar(p.name, p.phone)}<span class="grow"><b>${esc(p.name)}</b> <span class="mute">${esc(p.phone)}</span>
-      ${p.claimed && !p.paid ? `<span class="tag info">Báo đã chuyển</span>` : ""}</span><b class="num">${money(p.due)}</b>
+      ${payNote(p, p.due)}${p.claimed && !p.paid ? `<span class="tag info">Báo đã chuyển</span>` : ""}</span><b class="num">${money(p.paid ? p.due : p.left)}</b>
       <input type="checkbox" data-up="${esc(p.phone)}" ${p.paid ? "checked" : ""} aria-label="Đã nhận tiền của ${esc(p.name)}"></label>`;
   return `<div class="card"><h2>Chưa chuyển khoản${todo.length ? ` (${todo.length})` : ""}</h2>
       <div class="mute" style="margin-bottom:6px">Tick khi đã nhận tiền của người đó – tự chuyển sang "Đã trả" ở tab Chốt & thu.</div>
@@ -2516,7 +2532,8 @@ function payRows(t, cap) {
       if (!c) return null;
       const give = Math.min(left, subsidyOf(s, c.amount, c.portions));
       left -= give; amount += c.amount; sub += give; portions += c.portions;
-      return { ...c, s, sub: give, due: c.amount - give };
+      // shortcut: paid_amt tính theo hỗ trợ không trần, nên có trần mà trả một phần thì "còn thiếu" có thể lệch phần trần; nâng cấp nếu hay dùng trần
+      return { ...c, s, sub: give, due: c.amount - give, left: c.paid ? 0 : Math.max(0, c.amount - give - (c.paid_amt || 0)) };
     });
     const had = cells.filter(Boolean);
     return { ...p, cells, amount, sub, portions, due: amount - sub,
@@ -2542,9 +2559,9 @@ function drawPay() {
   // Phần của tôi: gom các bữa chưa trả theo tài khoản nhận -> mỗi tài khoản một mã QR
   let myCard = "";
   if (me) {
-    const unpaid = me.cells.filter(c => c && !c.paid && c.due > 0), groups = {};
-    unpaid.forEach(c => { const g = groups[c.s.bank + "|" + c.s.account] ||= { s: c.s, amount: 0 }; g.amount += c.due; });
-    const left = unpaid.reduce((a, c) => a + c.due, 0);
+    const unpaid = me.cells.filter(c => c && c.left > 0), groups = {};
+    unpaid.forEach(c => { const g = groups[c.s.bank + "|" + c.s.account] ||= { s: c.s, amount: 0 }; g.amount += c.left; });
+    const left = unpaid.reduce((a, c) => a + c.left, 0);
     myCard = `<div class="card"><h2>${left ? `Bạn cần trả ${money(left)}` : "✓ Bạn đã trả đủ"}</h2>
       <div class="mute">Tiền món ${money(me.amount)}${me.sub ? ` − Deeyu hỗ trợ ${money(me.sub)}` : ""} = ${money(me.due)}</div>
       ${Object.values(groups).filter(g => g.s.bank && g.s.account).map(g => `<div style="margin-top:14px">${payBoxHtml(g.s, g.amount)}</div>`).join("")}
@@ -2552,7 +2569,7 @@ function drawPay() {
   }
   // Ai thu bao nhiêu (giống "Thu hộ" trong sheet cũ)
   const owners = {};
-  rows.forEach(r => r.cells.forEach(c => { if (!c) return; const o = owners[c.s.owner_phone] ||= { name: c.s.owner_name, due: 0, got: 0 }; o.due += c.due; if (c.paid) o.got += c.due; }));
+  rows.forEach(r => r.cells.forEach(c => { if (!c) return; const o = owners[c.s.owner_phone] ||= { name: c.s.owner_name, due: 0, got: 0 }; o.due += c.due; o.got += c.due - c.left; }));
   $("#app").innerHTML = `
     ${myCard}
     <div class="card">
@@ -2588,14 +2605,14 @@ function drawPay() {
   };
   document.querySelectorAll("[data-pp]").forEach(b => b.onclick = async () => {
     const ph = b.dataset.pp, v = b.dataset.v === "1", person = state.data.people.find(p => p.phone === ph);
-    const mine = state.data.sessions.filter(s => s.owner_phone === state.user.phone && person?.by[s.id]), old = mine.map(s => person.by[s.id].paid);
-    mine.forEach(s => person.by[s.id].paid = v); drawPay();
+    const mine = state.data.sessions.filter(s => s.owner_phone === state.user.phone && person?.by[s.id]), old = mine.map(s => [person.by[s.id].paid, person.by[s.id].paid_amt]);
+    mine.forEach(s => { person.by[s.id].paid = v; person.by[s.id].paid_amt = v ? null : 0; }); drawPay();
     try { await api("setPaidMany", { ids, orderPhone: ph, paid: v }); }
-    catch (e) { mine.forEach((s, i) => person.by[s.id].paid = old[i]); drawPay(); toast(e.message); }
+    catch (e) { mine.forEach((s, i) => [person.by[s.id].paid, person.by[s.id].paid_amt] = old[i]); drawPay(); toast(e.message); }
   });
   if ($("#claimAll")) $("#claimAll").onclick = async () => {
     const b = $("#claimAll"); b.disabled = true;
-    try { await api("claimPaid", { ids: me.cells.filter(c => c && !c.paid && c.due > 0).map(c => c.s.id) }); toast("Đã báo người đặt ✓"); await viewPay(); }
+    try { await api("claimPaid", { ids: me.cells.filter(c => c && c.left > 0).map(c => c.s.id) }); toast("Đã báo người đặt ✓"); await viewPay(); }
     catch (e) { toast(e.message); b.disabled = false; }
   };
 }
