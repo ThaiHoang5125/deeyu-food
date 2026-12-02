@@ -1614,6 +1614,7 @@ async function placeNow() {
     saver.running = true;
     const d = await api("placeOrder", { id: sid, items, base: state.cartBase });
     if (d.orders) state.cartBase = orderSig(d.orders.filter(o => o.phone === me));
+    if (d.orders?.some(o => o.phone === me && !o.paid && o.paid_amt > 0)) saver.msg = "";   // đã trả một phần: để thanh dưới nhắc "còn thiếu" thay cho "Đã đặt"
     if (state.view === "session" && state.sid === sid) { const nt = state.data.notices; state.data = d.session ? d : state.data; if (!d.notices) state.data.notices = nt; }
   } catch (e) {
     const stale = e.message.startsWith("Đơn của bạn vừa được sửa");
